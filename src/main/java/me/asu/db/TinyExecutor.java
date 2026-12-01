@@ -3,8 +3,8 @@ package me.asu.db;
 import me.asu.tx.ConnectionManager;
 import me.asu.tx.DataSourceHolder;
 import me.asu.tx.TinyTxConnectionManager;
+import me.asu.tx.TransactionsException;
 import me.asu.tx.TxResult;
-import org.apache.commons.dbutils.DbUtils;
 import org.apache.commons.dbutils.QueryRunner;
 import org.apache.commons.dbutils.StatementConfiguration;
 import org.apache.commons.dbutils.handlers.ScalarHandler;
@@ -14,7 +14,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.*;
 
 public class TinyExecutor extends QueryRunner  implements DataSourceHolder  {
     protected static Integer globalNextBatchSize = 300;
@@ -30,20 +29,13 @@ public class TinyExecutor extends QueryRunner  implements DataSourceHolder  {
      */
     @SuppressWarnings("unchecked")
     public static <T> T qryOneObject(Connection connection, String sql, Object... params) {
-        ResultSet rs = null;
         try (PreparedStatement pst = connection.prepareStatement(sql)) {
-            int i = 1;
-            for (Object obj : params)
-                pst.setObject(i++, obj);
-            rs = pst.executeQuery();
-            if (rs.next())
-                return (T) rs.getObject(1);
-            else
-                return null;
+            bindParameters(pst, params);
+            try (ResultSet rs = pst.executeQuery()) {
+                return rs.next() ? (T) rs.getObject(1) : null;
+            }
         } catch (SQLException e) {
             throw new RuntimeException(e);
-        } finally {
-            DbUtils.closeQuietly(rs);
         }
     }
 
@@ -56,11 +48,8 @@ public class TinyExecutor extends QueryRunner  implements DataSourceHolder  {
      */
     public static int exe(Connection connection, String sql, Object... params) {
         try (PreparedStatement pst = connection.prepareStatement(sql)) {
-            int i = 1;
-            for (Object obj : params)
-                pst.setObject(i++, obj);
-            pst.execute();
-            return 1;
+            bindParameters(pst, params);
+            return pst.executeUpdate();
         } catch (SQLException e) {
             throw new RuntimeException(e);
         }
@@ -73,23 +62,11 @@ public class TinyExecutor extends QueryRunner  implements DataSourceHolder  {
      * @param params sql parameters
      * @return object in first row first column
      */
-    @SuppressWarnings("unchecked")
     public static <T> T qryOneObject(DataSource dataSource, String sql, Object... params) {
-        ResultSet rs = null;
-        try (Connection con = dataSource.getConnection(); //
-             PreparedStatement pst = con.prepareStatement(sql);) {
-            int i = 1;
-            for (Object obj : params)
-                pst.setObject(i++, obj);
-            rs = pst.executeQuery();// NOSONAR
-            if (rs.next())
-                return (T) rs.getObject(1);
-            else
-                return null;
+        try (Connection con = dataSource.getConnection()) {
+            return qryOneObject(con, sql, params);
         } catch (SQLException e) {
             throw new RuntimeException(e);
-        } finally {
-            DbUtils.closeQuietly(rs);
         }
     }
 
@@ -101,18 +78,20 @@ public class TinyExecutor extends QueryRunner  implements DataSourceHolder  {
      * @return rows quantity be affected
      */
     public static int exe(DataSource dataSource, String sql, Object... params) {
-        try (Connection con = dataSource.getConnection(); //
-             PreparedStatement pst = con.prepareStatement(sql);) {
-            int i = 1;
-            for (Object obj : params)
-                pst.setObject(i++, obj);
-            pst.execute();
-            return 1;
+        try (Connection con = dataSource.getConnection()) {
+            return exe(con, sql, params);
         } catch (SQLException e) {
             throw new RuntimeException(e);
         }
     }
 
+    private static void bindParameters(PreparedStatement statement, Object[] params) throws SQLException {
+        if (params != null) {
+            for (int i = 0; i < params.length; i++) {
+                statement.setObject(i + 1, params[i]);
+            }
+        }
+    }
 
 
     protected ConnectionManager connectionManager = TinyTxConnectionManager.instance();
@@ -162,16 +141,36 @@ public class TinyExecutor extends QueryRunner  implements DataSourceHolder  {
     }
 
 
+    @Override
     protected Connection prepareConnection() throws SQLException {
-        Connection con=this.threadLocalConnection.get();
-        if(con!=null)
+        Connection con = threadLocalConnection.get();
+        if (con != null) {
+            if (connectionManager != null && connectionManager.isInTransaction()) {
+                throw new TransactionsException("A caller-bound connection cannot be used in a managed transaction");
+            }
             return con;
-        if (connectionManager == null)
+        }
+        if (connectionManager == null) {
             return super.prepareConnection();
-        else
-            return connectionManager.getConnection(this);
+        }
+        return connectionManager.getConnection(this);
     }
 
+    @Override
+    protected void releaseConnection(Connection conn) {
+        if (conn == null || conn == threadLocalConnection.get()) {
+            return;
+        }
+        if (connectionManager == null) {
+            super.releaseConnection(conn);
+            return;
+        }
+        try {
+            connectionManager.releaseConnection(conn, this);
+        } catch (SQLException ignored) {
+            // Match QueryRunner's quiet connection release.
+        }
+    }
     @Override
     public Object getHolder() {// This is to implement DataSourceHolder interface
         return this;
@@ -304,27 +303,58 @@ public class TinyExecutor extends QueryRunner  implements DataSourceHolder  {
     }
 
     public boolean tryTx(Runnable txBody) {
-        TxResult txResult;
         startTrans();
         try {
-            txBody.run();
-            lastTxResult.set(commitTrans());
-            return true;
+            return runTransaction(txBody).isSuccess();
         } catch (Exception e) {
-            lastTxResult.set(rollbackTrans().addCommitEx(e));
             return false;
         }
     }
 
     public void tx(Runnable txBody) {
         startTrans();
+        TxResult result;
         try {
-            txBody.run();
-            lastTxResult.set(commitTrans());
+            result = runTransaction(txBody);
         } catch (Exception e) {
-            lastTxResult.set(rollbackTrans().addCommitEx(e));
             throw new RuntimeException(e);
         }
+        if (!result.isSuccess()) {
+            throw new TransactionsException(result.getInfo());
+        }
+    }
+
+    private TxResult runTransaction(Runnable txBody) throws Exception {
+        boolean committing = false;
+        try {
+            txBody.run();
+            committing = true;
+            TxResult result = commitTrans();
+            lastTxResult.set(result);
+            return result;
+        } catch (Exception | Error failure) {
+            TxResult result = new TxResult(committing ? TxResult.UNKNOW : TxResult.FAIL);
+            if (isIntrans()) {
+                try {
+                    result = rollbackTrans();
+                } catch (Exception | Error rollbackFailure) {
+                    if (failure != rollbackFailure) {
+                        failure.addSuppressed(rollbackFailure);
+                    }
+                    result.setResult(TxResult.UNKNOW);
+                    result.addRollbackEx(asException(rollbackFailure));
+                }
+            }
+            if (committing) {
+                result.setStage(TxResult.COMMIT_FAIL);
+            }
+            lastTxResult.set(result.addCommitEx(asException(failure)));
+            throw failure;
+        }
+    }
+
+    private static Exception asException(Throwable failure) {
+        return failure instanceof Exception exception ? exception : new TransactionsException(failure);
     }
 
     public static TxResult getLastTxResult() {

@@ -70,8 +70,13 @@ public class TinyDataSource implements DataSource {
 
     protected Connection getConnectionFromDriver(Properties props) throws SQLException {
         Driver driver = this.getDriver();
-        Objects.requireNonNull(driver, "Driver has not been set");
+        if (driver == null) {
+            throw new SQLException("No JDBC driver is configured");
+        }
         String url = this.getUrl();
+        if (url == null || url.isBlank()) {
+            throw new SQLException("No JDBC URL is configured");
+        }
         Log.debug("Creating new JDBC Driver Connection to [" + url + "]");
 
         return driver.connect(url, props);
@@ -123,6 +128,9 @@ public class TinyDataSource implements DataSource {
         Properties connProps = this.getConnectionProperties();
         if (connProps != null) {
             mergedProps.putAll(connProps);
+            for (String name : connProps.stringPropertyNames()) {
+                mergedProps.putIfAbsent(name, connProps.getProperty(name));
+            }
         }
 
         if (username != null) {
@@ -134,15 +142,28 @@ public class TinyDataSource implements DataSource {
         }
 
         Connection con = this.getConnectionFromDriver(mergedProps);
-        if (this.catalog != null) {
-            con.setCatalog(this.catalog);
+        if (con == null) {
+            throw new SQLException("The configured driver does not accept the JDBC URL");
         }
 
-        if (this.schema != null) {
-            con.setSchema(this.schema);
+        try {
+            if (this.catalog != null) {
+                con.setCatalog(this.catalog);
+            }
+            if (this.schema != null) {
+                con.setSchema(this.schema);
+            }
+            return con;
+        } catch (SQLException | RuntimeException | Error failure) {
+            try {
+                con.close();
+            } catch (SQLException | RuntimeException | Error closeFailure) {
+                if (failure != closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+            throw failure;
         }
-
-        return con;
     }
 
     public String getUrl() {

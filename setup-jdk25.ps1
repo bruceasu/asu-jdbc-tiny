@@ -1,20 +1,27 @@
-# Set JDK 25 as JAVA_HOME for this Maven build
-$env:JAVA_HOME = "C:\green\jdk-25.0.1+8"
-$env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
+param(
+    [string]$JdkPath = $env:JAVA_HOME
+)
 
-Write-Host "Using JDK: $env:JAVA_HOME" -ForegroundColor Green
-Write-Host "Java Version:" -ForegroundColor Green
-& "$env:JAVA_HOME\bin\java.exe" -version
+$ErrorActionPreference = 'Stop'
 
-Write-Host "`nMaven Version:" -ForegroundColor Green
-.\mvnw.cmd --version
+if (-not $JdkPath) {
+    throw 'Set JAVA_HOME or pass -JdkPath with the path to a JDK 25 or later.'
+}
 
-Write-Host "`n========================================" -ForegroundColor Cyan
-Write-Host "Environment Ready!" -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "You can now run Maven commands, for example:" -ForegroundColor Yellow
-Write-Host "  .\mvnw.cmd clean compile" -ForegroundColor White
-Write-Host "  .\mvnw.cmd clean package -DskipTests" -ForegroundColor White
-Write-Host "`nTo build and run:" -ForegroundColor Yellow
-Write-Host "  .\mvnw.cmd -q package -DskipTests" -ForegroundColor White
-Write-Host "  java -jar target\sql2pojo-1.0.0-SNAPSHOT.jar generate --help" -ForegroundColor White
+$jdkDirectory = (Resolve-Path -LiteralPath $JdkPath).Path
+$jdkRelease = Join-Path $jdkDirectory 'release'
+$jdkCompiler = Join-Path $jdkDirectory 'bin\javac.exe'
+if (-not (Test-Path -LiteralPath $jdkCompiler -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $jdkRelease -PathType Leaf)) {
+    throw "No JDK found at $jdkDirectory"
+}
+
+$javaVersion = Select-String -LiteralPath $jdkRelease -Pattern '^JAVA_VERSION="([0-9]+)' |
+    Select-Object -First 1
+if (-not $javaVersion -or [int]$javaVersion.Matches[0].Groups[1].Value -lt 25) {
+    throw "JDK 25 or later is required. Check $jdkDirectory."
+}
+
+$env:JAVA_HOME = $jdkDirectory
+$env:PATH = "$(Join-Path $jdkDirectory 'bin');$env:PATH"
+& (Join-Path $jdkDirectory 'bin\java.exe') -version

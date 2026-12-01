@@ -189,16 +189,10 @@ public class QueryRunner {
      *             <code>PreparedStatement</code>
      * @param sql  The SQL statement to prepare.
      * @return An initialized <code>PreparedStatement</code>.
-     * @throws SQLException if a database access error occurs
+     * @throws RuntimeException if a database access error occurs
      */
     protected PreparedStatement prepareStatement(Connection conn, String sql) {
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            configureStatement(ps);
-            return ps;
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
-        }
-
+        return QuietAction.executeWithUncheckedEx(() -> configureStatement(conn.prepareStatement(sql)));
     }
 
     /**
@@ -220,17 +214,12 @@ public class QueryRunner {
      * @since 1.6
      */
     protected PreparedStatement prepareStatement(Connection conn, String sql, int returnedKeys) {
-        try (PreparedStatement ps = conn.prepareStatement(sql, returnedKeys)) {
-            configureStatement(ps);
-            return ps;
-        } catch (SQLException e) {
-            throw new RuntimeException(e);
-        }
+        return QuietAction.executeWithUncheckedEx(() -> configureStatement(conn.prepareStatement(sql, returnedKeys)));
     }
 
-    private void configureStatement(Statement stmt) {
-        if (stmtConfig != null) {
-            QuietAction.executeWithUncheckedEx(() -> {
+    private <S extends Statement> S configureStatement(S stmt) throws SQLException {
+        try {
+            if (stmtConfig != null) {
                 if (stmtConfig.isFetchDirectionSet()) {
                     stmt.setFetchDirection(stmtConfig.getFetchDirection());
                 }
@@ -250,7 +239,17 @@ public class QueryRunner {
                 if (stmtConfig.isQueryTimeoutSet()) {
                     stmt.setQueryTimeout(stmtConfig.getQueryTimeout());
                 }
-            });
+            }
+            return stmt;
+        } catch (SQLException | RuntimeException | Error failure) {
+            try {
+                stmt.close();
+            } catch (SQLException | RuntimeException | Error closeFailure) {
+                if (failure != closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
+            throw failure;
         }
     }
 
@@ -269,7 +268,7 @@ public class QueryRunner {
      * @throws RuntimeException if a database access error occurs
      */
     protected CallableStatement prepareCall(Connection conn, String sql) {
-        return QuietAction.executeWithUncheckedEx(() -> conn.prepareCall(sql));
+        return QuietAction.executeWithUncheckedEx(() -> configureStatement(conn.prepareCall(sql)));
     }
 
     /**
@@ -288,6 +287,14 @@ public class QueryRunner {
                 "QueryRunner requires a DataSource to be invoked in this way, or a Connection should be passed in");
         return this.getDataSource().getConnection();
 
+    }
+
+    /**
+     * Releases a connection acquired by the runner for an operation.
+     * Subclasses can retain connections that have a longer-lived owner.
+     */
+    protected void releaseConnection(Connection conn) {
+        closeQuietly(conn);
     }
 
     /**
@@ -363,6 +370,14 @@ public class QueryRunner {
                 }
             }
         });
+    }
+
+    private void fillBatch(PreparedStatement stmt, Object[][] params) throws SQLException {
+        for (Object[] row : params) {
+            stmt.clearParameters();
+            fillStatement(stmt, row);
+            stmt.addBatch();
+        }
     }
 
     /**
@@ -477,7 +492,7 @@ public class QueryRunner {
         }
 
         SQLException e = new SQLException(msg.toString(), cause.getSQLState(),
-                cause.getErrorCode());
+                cause.getErrorCode(), cause);
         e.setNextException(cause);
 
         throw new RuntimeException(e);
@@ -542,11 +557,7 @@ public class QueryRunner {
             int[] rows = null;
             try {
                 stmt = this.prepareStatement(conn, sql);
-
-                for (int i = 0; i < params.length; i++) {
-                    this.fillStatement(stmt, params[i]);
-                    stmt.addBatch();
-                }
+                fillBatch(stmt, params);
                 rows = stmt.executeBatch();
             } catch (SQLException e) {
                 this.rethrow(e, sql, (Object[]) params);
@@ -554,7 +565,7 @@ public class QueryRunner {
             return rows;
         } finally {
             closeQuietly(stmt);
-            closeQuietly(conn);
+            if (closeConn) releaseConnection(conn);
         }
     }
 
@@ -664,8 +675,9 @@ public class QueryRunner {
             }
             return result;
         } finally {
+            closeQuietly(rs);
             closeQuietly(stmt);
-            closeQuietly(conn);
+            if (closeConn) releaseConnection(conn);
         }
     }
 
@@ -798,7 +810,7 @@ public class QueryRunner {
             return rows;
         } finally {
             closeQuietly(stmt);
-            closeQuietly(conn);
+            if (closeConn) releaseConnection(conn);
         }
     }
 
@@ -880,26 +892,25 @@ public class QueryRunner {
         try {
             Objects.requireNonNull(conn, "Null connection");
             Objects.requireNonNull(sql, "Null  SQL statement");
-            Objects.requireNonNull(params, "Null parameters. If parameters aren't need, pass an empty array.");
-
-            Long generatedKeys = null;
 
             try {
-                stmt = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS);
+                stmt = this.prepareStatement(conn, sql, Statement.RETURN_GENERATED_KEYS);
                 this.fillStatement(stmt, params);
                 stmt.executeUpdate();
-                ResultSet resultSet = stmt.getGeneratedKeys();
-                if (resultSet != null && resultSet.next()) {
-                    generatedKeys = resultSet.getLong(1);
+                try (ResultSet keys = stmt.getGeneratedKeys()) {
+                    if (keys != null && keys.next()) {
+                        long key = keys.getLong(1);
+                        return keys.wasNull() ? null : key;
+                    }
                 }
             } catch (SQLException e) {
                 this.rethrow(e, sql, params);
             }
 
-            return generatedKeys;
+            return null;
         } finally {
             closeQuietly(stmt);
-            closeQuietly(conn);
+            if (closeConn) releaseConnection(conn);
         }
     }
 
@@ -964,19 +975,15 @@ public class QueryRunner {
             List<Long> generatedKeys = new LinkedList<>();
             try {
                 stmt = this.prepareStatement(conn, sql, Statement.RETURN_GENERATED_KEYS);
-
-                for (int i = 0; i < params.length; i++) {
-                    this.fillStatement(stmt, params[i]);
-                    stmt.addBatch();
-                }
+                fillBatch(stmt, params);
                 stmt.executeBatch();
-                ResultSet rs = stmt.getGeneratedKeys();
-
-                if (rs == null) return null;
-
-                while (rs.next()) generatedKeys.add(rs.getLong(1));
-
-                return generatedKeys;
+                try (ResultSet keys = stmt.getGeneratedKeys()) {
+                    if (keys == null) return null;
+                    while (keys.next()) {
+                        long key = keys.getLong(1);
+                        generatedKeys.add(keys.wasNull() ? null : key);
+                    }
+                }
             } catch (SQLException e) {
                 this.rethrow(e, sql, (Object[]) params);
             }
@@ -984,7 +991,7 @@ public class QueryRunner {
             return generatedKeys;
         } finally {
             closeQuietly(stmt);
-            closeQuietly(conn);
+            if (closeConn) releaseConnection(conn);
         }
     }
 
@@ -1131,7 +1138,7 @@ public class QueryRunner {
             throw new RuntimeException(e);
         } finally {
             closeQuietly(stmt);
-            if (closeConn) closeQuietly(conn);
+            if (closeConn) releaseConnection(conn);
         }
         return -1;
 
@@ -1161,18 +1168,14 @@ public class QueryRunner {
             List<T> results = new LinkedList<T>();
             stmt = this.prepareCall(conn, sql);
             this.fillStatement(stmt, params);
-            boolean moreResultSets = stmt.execute();
-            // Handle multiple result sets by passing them through the handler
-            // retaining the final result
-            ResultSet rs = null;
-            while (moreResultSets) {
-                try {
-                    rs = stmt.getResultSet();
-                    results.add(rsh.handle(rs));
-                    moreResultSets = stmt.getMoreResults();
-                } finally {
-                    closeQuietly(rs);
+            boolean hasResultSet = stmt.execute();
+            while (hasResultSet || stmt.getUpdateCount() != -1) {
+                if (hasResultSet) {
+                    try (ResultSet rs = stmt.getResultSet()) {
+                        results.add(rsh.handle(rs));
+                    }
                 }
+                hasResultSet = stmt.getMoreResults();
             }
             this.retrieveOutParameters(stmt, params);
             return results;
@@ -1185,7 +1188,7 @@ public class QueryRunner {
             throw new RuntimeException(e);
         } finally {
             closeQuietly(stmt);
-            if (closeConn) closeQuietly(conn);
+            if (closeConn) releaseConnection(conn);
         }
         return null;
     }

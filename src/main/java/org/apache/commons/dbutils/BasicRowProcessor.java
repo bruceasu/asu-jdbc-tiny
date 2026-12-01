@@ -20,6 +20,8 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.*;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /**
  * Basic implementation of the <code>RowProcessor</code> interface.
@@ -207,22 +209,42 @@ public class BasicRowProcessor implements RowProcessor {
          */
         private static final long serialVersionUID = -2848100435296897392L;
 
+        private String normalizeKey(Object key) {
+            return key.toString().toLowerCase(Locale.ENGLISH);
+        }
+
+        private String storedKey(Object key) {
+            return lowerCaseMap.get(normalizeKey(key));
+        }
+
+        private String keyForWrite(String key) {
+            String stored = storedKey(key);
+            return super.containsKey(stored) ? stored : key;
+        }
+
+        private void updateKeyIndex(String key) {
+            if (super.containsKey(key)) {
+                lowerCaseMap.put(normalizeKey(key), key);
+            } else {
+                lowerCaseMap.remove(normalizeKey(key));
+            }
+        }
+
         /** {@inheritDoc} */
         @Override
         public boolean containsKey(Object key) {
-            Object realKey = lowerCaseMap.get(key.toString().toLowerCase(Locale.ENGLISH));
-            return super.containsKey(realKey);
-            // Possible optimisation here:
-            // Since the lowerCaseMap contains a mapping for all the keys,
-            // we could just do this:
-            // return lowerCaseMap.containsKey(key.toString().toLowerCase());
+            return super.containsKey(storedKey(key));
         }
 
         /** {@inheritDoc} */
         @Override
         public Object get(Object key) {
-            Object realKey = lowerCaseMap.get(key.toString().toLowerCase(Locale.ENGLISH));
-            return super.get(realKey);
+            return super.get(storedKey(key));
+        }
+
+        @Override
+        public Object getOrDefault(Object key, Object defaultValue) {
+            return super.getOrDefault(storedKey(key), defaultValue);
         }
 
         /** {@inheritDoc} */
@@ -235,7 +257,7 @@ public class BasicRowProcessor implements RowProcessor {
              * (That's why we call super.remove(oldKey) and not just
              * super.put(key, value))
              */
-            Object oldKey = lowerCaseMap.put(key.toLowerCase(Locale.ENGLISH), key);
+            Object oldKey = lowerCaseMap.put(normalizeKey(key), key);
             Object oldValue = super.remove(oldKey);
             super.put(key, value);
             return oldValue;
@@ -254,8 +276,76 @@ public class BasicRowProcessor implements RowProcessor {
         /** {@inheritDoc} */
         @Override
         public Object remove(Object key) {
-            Object realKey = lowerCaseMap.remove(key.toString().toLowerCase(Locale.ENGLISH));
+            Object realKey = lowerCaseMap.remove(normalizeKey(key));
             return super.remove(realKey);
+        }
+
+        @Override
+        public boolean remove(Object key, Object value) {
+            if (super.remove(storedKey(key), value)) {
+                lowerCaseMap.remove(normalizeKey(key));
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public void clear() {
+            super.clear();
+            lowerCaseMap.clear();
+        }
+
+        @Override
+        public Object putIfAbsent(String key, Object value) {
+            String realKey = keyForWrite(key);
+            Object previous = super.putIfAbsent(realKey, value);
+            updateKeyIndex(realKey);
+            return previous;
+        }
+
+        @Override
+        public Object replace(String key, Object value) {
+            return super.replace(storedKey(key), value);
+        }
+
+        @Override
+        public boolean replace(String key, Object oldValue, Object newValue) {
+            return super.replace(storedKey(key), oldValue, newValue);
+        }
+
+        @Override
+        public Object computeIfAbsent(String key, Function<? super String, ?> mappingFunction) {
+            Objects.requireNonNull(mappingFunction);
+            String realKey = keyForWrite(key);
+            Object value = super.computeIfAbsent(realKey, ignored -> mappingFunction.apply(key));
+            updateKeyIndex(realKey);
+            return value;
+        }
+
+        @Override
+        public Object computeIfPresent(String key, BiFunction<? super String, ? super Object, ?> remappingFunction) {
+            Objects.requireNonNull(remappingFunction);
+            String realKey = keyForWrite(key);
+            Object value = super.computeIfPresent(realKey, (ignored, previous) -> remappingFunction.apply(key, previous));
+            updateKeyIndex(realKey);
+            return value;
+        }
+
+        @Override
+        public Object compute(String key, BiFunction<? super String, ? super Object, ?> remappingFunction) {
+            Objects.requireNonNull(remappingFunction);
+            String realKey = keyForWrite(key);
+            Object value = super.compute(realKey, (ignored, previous) -> remappingFunction.apply(key, previous));
+            updateKeyIndex(realKey);
+            return value;
+        }
+
+        @Override
+        public Object merge(String key, Object value, BiFunction<? super Object, ? super Object, ?> remappingFunction) {
+            String realKey = keyForWrite(key);
+            Object merged = super.merge(realKey, value, remappingFunction);
+            updateKeyIndex(realKey);
+            return merged;
         }
     }
 

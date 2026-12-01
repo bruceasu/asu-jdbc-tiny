@@ -23,7 +23,7 @@ import java.sql.SQLException;
  */
 public abstract class ThreadConnectionManager implements ConnectionManager {
 
-	private ThreadLocal<TxInfo> threadedTxInfo = new ThreadLocal<TxInfo>();
+	private final ThreadLocal<TxInfo> threadedTxInfo = new ThreadLocal<>();
 
 	@Override
 	public boolean isInTransaction() {
@@ -40,11 +40,14 @@ public abstract class ThreadConnectionManager implements ConnectionManager {
 
 	@Override
 	public void startTransaction() {
-		threadedTxInfo.set(new TxInfo());
+		startTransaction(Connection.TRANSACTION_READ_COMMITTED);
 	}
 
 	@Override
 	public void startTransaction(int txIsolationLevel) {
+		if (isInTransaction()) {
+			throw new TransactionsException("A transaction is already active on this thread");
+		}
 		threadedTxInfo.set(new TxInfo(txIsolationLevel));
 	}
 
@@ -53,7 +56,11 @@ public abstract class ThreadConnectionManager implements ConnectionManager {
 	}
 
 	public void setThreadTxInfo(TxInfo txInfo) {
-		threadedTxInfo.set(txInfo);
+		if (txInfo == null) {
+			threadedTxInfo.remove();
+		} else {
+			threadedTxInfo.set(txInfo);
+		}
 	}
 
 }

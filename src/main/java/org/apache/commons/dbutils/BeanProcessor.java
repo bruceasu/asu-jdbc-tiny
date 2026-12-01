@@ -61,18 +61,16 @@ public class BeanProcessor {
     private static final Map<Class<?>, Object> primitiveDefaults = new HashMap<Class<?>, Object>();
 
     /**
-     * ServiceLoader to find <code>ColumnHandler</code> implementations on the classpath.  The iterator for this is
-     * lazy and each time <code>iterator()</code> is called.
+     * Column handlers discovered on the classpath.
      */
-    // FIXME_ I think this instantiates new handlers on each iterator() call. This might be worth caching upfront.
-    private static final ServiceLoader<ColumnHandler> columnHandlers = ServiceLoader.load(ColumnHandler.class);
+    private static final List<ColumnHandler> columnHandlers =
+            ServiceLoader.load(ColumnHandler.class).stream().map(ServiceLoader.Provider::get).toList();
 
     /**
-     * ServiceLoader to find <code>PropertyHandler</code> implementations on the classpath.  The iterator for this is
-     * lazy and each time <code>iterator()</code> is called.
+     * Property handlers discovered on the classpath.
      */
-    // FIXME_ I think this instantiates new handlers on each iterator() call. This might be worth caching upfront.
-    private static final ServiceLoader<PropertyHandler> propertyHandlers = ServiceLoader.load(PropertyHandler.class);
+    private static final List<PropertyHandler> propertyHandlers =
+            ServiceLoader.load(PropertyHandler.class).stream().map(ServiceLoader.Provider::get).toList();
 
     /**
      * ResultSet column to bean property name overrides.

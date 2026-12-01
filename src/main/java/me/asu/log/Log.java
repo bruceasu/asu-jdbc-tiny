@@ -2,12 +2,11 @@ package me.asu.log;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.text.DecimalFormat;
-import java.text.NumberFormat;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * A low overhead, lightweight logging system.
@@ -244,21 +243,16 @@ public class Log {
      * logging differently.
      */
     public static class Logger {
-        private final long firstLogTime = System.currentTimeMillis();
-        private final NumberFormat formatter = new DecimalFormat("000");
-        private final NumberFormat formatter2 = new DecimalFormat("00");
+        private final long firstLogTime = System.nanoTime();
 
         public void log(int level, String category, String message, Throwable ex) {
             StringBuffer sb = new StringBuffer(1000);
-            long time = System.currentTimeMillis() - firstLogTime;
+            long time = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstLogTime);
             long minutes = time / (1000 * 60);
             long seconds = time / (1000) % 60;
-            long millis = time % 60;
+            long millis = time % 1000;
             sb.append( getFullDateTime()).append("/");
-            sb.append(formatter2.format(minutes));
-            sb.append(':');
-            sb.append(formatter2.format(seconds));
-            sb.append('.').append(formatter.format(millis));
+            sb.append(String.format("%02d:%02d.%03d", minutes, seconds, millis));
 
             if (LOG_DESC_MAP.containsKey(level)) sb.append("[").append(LOG_DESC_MAP.get(level)).append("] ");
 
